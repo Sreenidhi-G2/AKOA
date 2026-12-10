@@ -1,0 +1,53 @@
+# AKOA policy: when is an action worth recommending, how risky is it, and who must approve.
+#
+# Every threshold the policy engine uses is here, and GET /api/policy echoes this file,
+# so a recommendation can always be traced back to the rule that produced it.
+
+name: default
+version: 1
+
+# How far back each rule looks. Durations are minutes (m) or hours (h), 5m to 7d.
+# Demo-scale defaults; a production deployment would use days for the idle rule.
+lookback:
+  scale_up: 30m
+  scale_down: 6h
+  idle: 6h
+
+# Share of the lookback window that must actually contain data. A service that only
+# existed for 20 minutes cannot be called "idle for 6 hours".
+min_coverage: 0.9
+
+thresholds:
+  # CPU values are the service's total usage as a % of its total CPU REQUEST.
+  low_cpu_pct: 30         # below this = candidate for scale-down
+  target_cpu_pct: 60      # replicas are sized so average utilization lands here
+  pressure_cpu_pct: 100   # at or above this = candidate for scale-up
+  idle_cpu_pct: 10        # idle = CPU below this AND traffic below idle_req_rate
+  idle_req_rate: 1.0      # requests per second
+
+  # Share of one-minute samples in the window where the condition must hold.
+  sustained_fraction:
+    scale_down: 0.90
+    scale_up: 0.80
+    idle: 0.95
+
+replicas:
+  min_auto: 1             # NEVER go below this automatically. Must be >= 1.
+  max: 10
+  max_step_up: 2          # a single recommendation adds at most this many replicas
+  # Scaling to 0 is only ever offered as a HIGH-risk recommendation that needs
+  # administrator approval with typed confirmation. Set false to never offer it.
+  allow_scale_to_zero: true
+
+capacity:
+  headroom_pct: 10        # keep this much unrequested cluster capacity free when scaling up
+
+safety:
+  # Even a LOW-risk recommendation needs a human unless you turn this on.
+  auto_execute_low_risk: false
+  # While no forecast exists, nothing is auto-eligible (demand could rebound unseen).
+  forecast_required_for_auto: true
+  # Confidence is measured from the data; without a forecast it is also capped here.
+  confidence_cap_without_forecast: 0.85
+  # Services that are never offered for shutdown.
+  critical_services: []

@@ -33,9 +33,9 @@ def load_settings() -> Settings:
     return Settings(
         prometheus_url=os.getenv("AKOA_PROMETHEUS_URL", "http://localhost:9090"),
         namespace=os.getenv("AKOA_NAMESPACE", "default"),
-        services=_csv("AKOA_SERVICES", "frontend,backend,db-service"),
+        services=_csv("AKOA_SERVICES", "frontend,backend,db-service,caching,cdn,delivery,inventory,logistics,notification,order,payment"),
         environment=os.getenv("AKOA_ENVIRONMENT", "Development / Minikube"),
-        cors_origins=_csv("AKOA_CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"),
+        cors_origins=_csv("AKOA_CORS_ORIGINS", "http://localhost:8080,http://127.0.0.1:5173"),
         dependencies_file=Path(os.getenv("AKOA_DEPENDENCIES_FILE", root / "dependencies.yaml")),
         pricing_file=Path(os.getenv("AKOA_PRICING_FILE", root / "pricing.yaml")),
         rate_window=os.getenv("AKOA_RATE_WINDOW", "1m"),

@@ -12,7 +12,7 @@ def compute_status(
     desired: float | None,
     ready: float | None,
     cpu_pct: float | None,
-    req_rate: float | None,
+    req_rate: float | None, 
     error_rate: float | None,
     restarts_1h: float | None,
     cfg: Settings,

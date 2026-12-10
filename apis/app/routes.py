@@ -173,3 +173,4 @@ async def cost_estimate(
 
 async def telemetry_pair(prom: PrometheusClient, s: Settings, window: str):
     return await asyncio.gather(telemetry.collect_fleet(prom, s), cost_engine.collect_usage(prom, s, window))
+
