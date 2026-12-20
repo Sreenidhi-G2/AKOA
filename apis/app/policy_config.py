@@ -88,8 +88,8 @@ def _minutes(value, where: str) -> int:
     if not m:
         raise PolicyConfigError(f"{where}: '{value}' is not a duration like 30m or 6h")
     n = int(m.group(1)) * (60 if m.group(2) == "h" else 1)
-    if not 5 <= n <= 10080:
-        raise PolicyConfigError(f"{where}: '{value}' must be between 5m and 7d")
+    if not 2 <= n <= 10080: #change to 5 later 
+        raise PolicyConfigError(f"{where}: '{value}' must be between 2m and 7d")
     return n
 
 

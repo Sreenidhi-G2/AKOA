@@ -1,0 +1,54 @@
+# Everything about the demo fleet lives here. To add a service, add one entry under `services`.
+# Then add its name to AKOA_SERVICES (and dependencies.yaml) so the AKOA API reports it.
+
+defaults:
+  port: 8000                    # port the container listens on and the Service exposes
+  replicas: 1
+  imageTag: "1.0"               # image = akoa-<name>:<imageTag> unless a service sets `image`
+  imagePullPolicy: Never        # images are built into Minikube (minikube image build)
+  serviceType: ClusterIP
+  cpuRequest: 100m
+  memRequest: 128Mi
+  cpuLimit: 500m
+  memLimit: 256Mi
+  readiness:
+    path: /health               # all demo services expose this; see disableReadiness below
+    initialDelaySeconds: 3
+    periodSeconds: 5
+
+# Optional per-service keys: image, port, replicas, serviceType, cpuRequest, memRequest,
+# cpuLimit, memLimit, disableReadiness (true = no readiness probe).
+services:
+  - name: frontend
+    port: 8000
+    serviceType: NodePort       # reachable with: minikube service frontend --url
+  - name: backend
+  - name: db-service
+    image: akoa-db:1.0          # image name differs from the service name
+    port: 8000
+  - name: caching
+    port: 8000
+  # --- Not in the zip you sent (those files were empty). Ports and images are ASSUMED:
+  # --- change them to match what each image really listens on.
+  - name: cdn
+    port: 8000
+  - name: delivery
+    port: 8000
+  - name: inventory
+    cpuRequest: 20m
+    port: 8000
+  - name: logistics
+    port: 8000
+  - name: notification
+    port: 8000
+  - name: order
+    port: 8000
+  - name: payment
+    port: 8000
+
+monitoring:
+  enabled: true
+  namespace: monitoring         # where Prometheus's ServiceMonitor must live (kube-prometheus-stack release)
+  release: monitoring           # label the Prometheus operator selects on
+  interval: 15s
+  path: /metrics

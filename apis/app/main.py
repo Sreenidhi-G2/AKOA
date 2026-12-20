@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from . import accounts_config, errors, store as store_mod
+from . import accounts_config, errors, execution_config, store as store_mod
 from . import policy_config
 from . import pricing as pricing_mod
 from .config import Settings, load_settings
@@ -13,6 +13,10 @@ from .routes import router
 from .routes_accounts import router as accounts_router
 from .security import guard_if_enabled
 from .routes_recommendations import router as recommendations_router
+from .routes_pipeline import router as pipeline_router
+from .pipeline import Pipeline
+from .scaler import Scaler, build_scaler
+from .scaling_store import ScalingStore
 
 
 def create_app(
@@ -22,11 +26,14 @@ def create_app(
     policy: policy_config.PolicyConfig | None = None,
     accounts: accounts_config.AccountsConfig | None = None,
     db=None,  # a Mongo database object; None = connect lazily using AKOA_MONGO_URL
+    execution: execution_config.ExecutionConfig | None = None,
+    scaler: Scaler | None = None,  # None = built from the execution mode (nothing in dry_run)
 ) -> FastAPI:
     settings = settings or load_settings()
     pricing = pricing or pricing_mod.load(settings.pricing_file)  # fails fast on a bad pricing.yaml
     policy = policy or policy_config.load()  # fails fast on a bad policy.yaml
     accounts = accounts or accounts_config.load_accounts_config()
+    execution = execution or execution_config.load_execution_config()  # fails fast on a bad AKOA_EXECUTION_MODE
     owns_client = prom is None
     prom = prom or PrometheusClient(settings.prometheus_url)
 
@@ -47,6 +54,9 @@ def create_app(
     app.state.policy = policy
     app.state.accounts = accounts
     app.state.store = store_mod.Store(accounts, db)
+    app.state.pipeline = Pipeline(
+        app.state.store, ScalingStore(app.state.store), scaler or build_scaler(execution.mode, settings.namespace), execution, policy
+    )
     app.add_middleware(
         CORSMiddleware, allow_origins=list(settings.cors_origins), allow_methods=["GET", "POST", "PATCH"], allow_headers=["*"]
     )
@@ -56,6 +66,7 @@ def create_app(
     app.include_router(router, dependencies=guard)
     app.include_router(recommendations_router, dependencies=guard)
     app.include_router(accounts_router)
+    app.include_router(pipeline_router)
     return app
 
 

@@ -1,0 +1,19 @@
+apiVersion: v1
+kind: Service
+
+metadata:
+  name: caching
+  labels:
+    monitoring: akoa
+
+spec:
+  selector:
+    app: caching
+
+  ports:
+    - protocol: TCP
+      name: http
+      port: 8003
+      targetPort: 8003
+
+  type: ClusterIP

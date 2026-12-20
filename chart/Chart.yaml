@@ -1,0 +1,6 @@
+apiVersion: v2
+name: akoa-services
+description: AKOA demo microservices (one Deployment + Service each, scraped by Prometheus)
+type: application
+version: 0.1.0
+appVersion: "1.0"

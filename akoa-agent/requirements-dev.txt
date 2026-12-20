@@ -1,0 +1,12 @@
+-r requirements.txt
+pytest>=8
+anyio>=4
+# Integration tests run the real AKOA backend and the real MCP server, so their dependencies are needed too:
+fastapi>=0.110
+uvicorn>=0.29
+pyyaml>=6.0
+pymongo>=4.10,<5
+PyJWT>=2.8
+kubernetes>=31
+mongomock-motor
+prometheus-client

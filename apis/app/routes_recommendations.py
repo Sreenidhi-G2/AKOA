@@ -5,6 +5,7 @@ import re
 
 from fastapi import APIRouter, Query, Request
 
+from . import rec_cache
 from . import recommendations as rec_engine
 from .errors import ApiError
 from .policy_config import PolicyConfig
@@ -24,7 +25,14 @@ async def _build(request: Request, service: str | None) -> RecommendationsRespon
     if service is not None:
         _require_service(s, service)
     svcs = [service] if service else list(s.services)
-    return await rec_engine.build(_prom(request), s, _policy(request), _pricing(request), _profile(request, None), svcs)
+
+    async def compute():
+        return await rec_engine.build(_prom(request), s, _policy(request), _pricing(request), _profile(request, None), svcs)
+
+    cache = getattr(request.app.state, "rec_cache", None)
+    if cache is None:
+        cache = request.app.state.rec_cache = rec_cache.SingleFlightCache(rec_cache.ttl_from_env())
+    return await cache.get(service or "*", compute)
 
 
 @router.get("/policy", tags=["policy"])

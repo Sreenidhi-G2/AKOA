@@ -1,0 +1,36 @@
+# Least-privilege access for the AKOA API when it runs INSIDE the cluster (live execution mode).
+# It can read Deployments and change ONLY their replica count (the `scale` subresource),
+# in one namespace. It cannot delete anything, edit images, or touch other resources.
+# Not needed while the API runs on your machine with your own kubeconfig.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: akoa-api
+  namespace: default
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: akoa-scaler
+  namespace: default
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list"]
+  - apiGroups: ["apps"]
+    resources: ["deployments/scale"]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: akoa-scaler
+  namespace: default
+subjects:
+  - kind: ServiceAccount
+    name: akoa-api
+    namespace: default
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: akoa-scaler

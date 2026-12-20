@@ -9,7 +9,7 @@ version: 1
 # How far back each rule looks. Durations are minutes (m) or hours (h), 5m to 7d.
 # Demo-scale defaults; a production deployment would use days for the idle rule.
 lookback:
-  scale_up: 30m
+  scale_up: 2m
   scale_down: 6h
   idle: 6h
 

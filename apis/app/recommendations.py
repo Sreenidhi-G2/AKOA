@@ -19,6 +19,7 @@ from .prometheus import PrometheusClient, scalar
 from .telemetry import Fleet
 
 STEP = "1m"
+MAX_CONCURRENT_QUERIES = 8  # never flood Prometheus (or the HTTP connection pool) with the ~140 window queries at once
 
 
 # ------------------------------------------------------------------ queries
@@ -81,7 +82,13 @@ async def collect_measurements(prom: PrometheusClient, s: Settings, cfg: PolicyC
     per_svc = {svc: measurement_queries(s, cfg, svc) for svc in svcs}
     jobs = [(svc, k, q) for svc, qs in per_svc.items() for k, q in qs.items()]
     jobs += [(None, k, q) for k, q in CAPACITY_QUERIES.items()]
-    results = await asyncio.gather(*(prom.query(q) for _, _, q in jobs))
+    gate = asyncio.Semaphore(MAX_CONCURRENT_QUERIES)
+
+    async def ask(q: str):
+        async with gate:
+            return await prom.query(q)
+
+    results = await asyncio.gather(*(ask(q) for _, _, q in jobs))
 
     raw: dict[str | None, dict[str, float | None]] = {}
     for (svc, k, _), res in zip(jobs, results):

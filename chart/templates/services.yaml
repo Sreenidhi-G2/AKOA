@@ -1,0 +1,58 @@
+{{- $d := .Values.defaults }}
+{{- range .Values.services }}
+{{- $port := .port | default $d.port }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .name }}
+  labels:
+    app: {{ .name }}
+spec:
+  replicas: {{ .replicas | default $d.replicas }}
+  selector:
+    matchLabels:
+      app: {{ .name }}
+  template:
+    metadata:
+      labels:
+        app: {{ .name }}
+    spec:
+      containers:
+        - name: {{ .name }}
+          image: {{ .image | default (printf "akoa-%s:%s" .name $d.imageTag) }}
+          imagePullPolicy: {{ $d.imagePullPolicy }}
+          ports:
+            - containerPort: {{ $port }}
+          {{- if not .disableReadiness }}
+          readinessProbe:
+            httpGet:
+              path: {{ $d.readiness.path }}
+              port: {{ $port }}
+            initialDelaySeconds: {{ $d.readiness.initialDelaySeconds }}
+            periodSeconds: {{ $d.readiness.periodSeconds }}
+          {{- end }}
+          resources:
+            requests:
+              cpu: {{ .cpuRequest | default $d.cpuRequest | quote }}
+              memory: {{ .memRequest | default $d.memRequest | quote }}
+            limits:
+              cpu: {{ .cpuLimit | default $d.cpuLimit | quote }}
+              memory: {{ .memLimit | default $d.memLimit | quote }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .name }}
+  labels:
+    app: {{ .name }}
+    monitoring: akoa
+spec:
+  type: {{ .serviceType | default $d.serviceType }}
+  selector:
+    app: {{ .name }}
+  ports:
+    - name: http
+      port: {{ $port }}
+      targetPort: {{ $port }}
+{{- end }}
