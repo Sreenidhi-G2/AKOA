@@ -14,10 +14,16 @@ Answers questions about your cluster using the 14 read-only `akoa-mcp` tools. It
 ollama pull qwen3:8b            # needs ~6 GB RAM/VRAM free; AKOA_AGENT_MODEL=qwen3:4b if tight
 cd akoa-agent
 python -m pip install -r requirements.txt
-# backend must be running (default http://localhost:8080) with auth on
+# backend must be running (default http://localhost:8100) with auth on
 python -m akoa_agent            # asks for your AKOA email/password
 ```
 Env (all optional): `AKOA_API_URL`, `AKOA_AGENT_MODEL` (qwen3:8b), `AKOA_AGENT_OLLAMA_URL`, `AKOA_AGENT_NUM_CTX` (16384), `AKOA_AGENT_THINK` (false), `AKOA_AGENT_MAX_TOOL_CALLS`, `AKOA_AGENT_RUN_TIMEOUT_S`, `AKOA_AGENT_MCP_DIR` (default `../akoa-mcp`), `AKOA_AGENT_TOKEN` (skip the login prompt).
+
+## Copilot page API
+```powershell
+python -m akoa_agent.api        # http://127.0.0.1:8200 (needs MongoDB, the backend, Ollama)
+```
+The frontend talks to it at `VITE_AKOA_AGENT_BASE_URL` (default `http://localhost:8200`). It checks the caller's token with the backend (`GET /api/me`), keeps conversations in MongoDB (`agent_threads`, private to their owner) and streams each answer as Server-Sent Events. Env (optional): `AKOA_AGENT_PORT`, `AKOA_AGENT_HOST`, `AKOA_AGENT_CORS_ORIGINS` (comma list; default includes localhost:8080/5173/3000), `AKOA_MONGO_URL`, `AKOA_MONGO_DB`, `AKOA_AGENT_MAX_CONCURRENT` (2).
 
 ## Tests
 ```powershell

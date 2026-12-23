@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class Config:
-    api_url: str = "http://localhost:8080"  # AKOA backend base URL (no trailing slash)
+    api_url: str = "http://localhost:8100"  # AKOA backend base URL (no trailing slash)
     api_token: str | None = None  # stdio mode: the user's JWT, supplied by whoever spawns this process
     timeout_s: float = 20.0  # per backend request
     max_items: int = 25  # cap on any list returned to the model

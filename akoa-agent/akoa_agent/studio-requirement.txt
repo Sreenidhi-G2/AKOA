@@ -1,0 +1,5 @@
+# LangGraph Studio (dev tool). Needs Python 3.11+ (use your 3.12).
+-r requirements.txt
+langgraph-cli[inmem]>=0.4
+# Then run: python -m pip install "mcp>=1.24,<2"
+# (the CLI pulls mcp 2.x, which only powers its own optional /mcp endpoint; our MCP adapter needs mcp 1.x)

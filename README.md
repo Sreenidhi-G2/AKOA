@@ -1,317 +1,307 @@
 # AKOA: Autonomous Kubernetes Operations Agent
 
-AKOA observes a Kubernetes environment, works out what it costs and where resources are wasted, and (in later phases) forecasts load, recommends actions and executes approved changes safely.
+AKOA observes a Kubernetes environment, works out what it costs and where resources are wasted, recommends changes, and (only after a human approves) applies them safely. An AI copilot answers questions about the cluster, read-only.
 
-> **Core idea:** Observe → Understand → Decide → Optimize. A deterministic policy engine sits between any AI suggestion and Kubernetes. The LLM explains and proposes; it never executes, sends email, or bypasses policy.
-
-This README gets the **part that exists today** running on your machine: a three-service demo app on Minikube, Prometheus + Grafana, a load/dataset toolkit, and a read-only AKOA API with a cost engine.
+> **Core idea:** Observe → Understand → Decide → Act. A deterministic policy engine sits between any AI suggestion and Kubernetes. The LLM explains and proposes; it never executes, sends email, or bypasses policy.
 
 ---
 
 ## 1. Project status
 
-| Phase | Status |
+| Part | Status |
 |---|---|
-| Local Kubernetes (Minikube) + demo microservices | Done |
-| Observability (Prometheus, Grafana, kube-state-metrics, app `/metrics`) | Done |
-| Workload simulation + dataset collection | Done |
-| AKOA read-only API (services, metrics, overview) | Done |
-| Cost engine + pricing config | Done |
+| Local Kubernetes (Minikube), 11 demo services (Helm chart), Prometheus + Grafana | Done |
+| Load generator and dataset tools | Done |
+| AKOA API: services, metrics, overview, costs | Done |
+| Policy engine and recommendations (`policy.yaml`) | Done |
+| Approve / reject / execute pipeline (dry-run by default), audit log | Done |
+| Accounts: login, roles (viewer / engineer / admin), profile, settings (MongoDB) | Done |
+| Web UI (React) | Done, wired to the API |
+| `akoa-mcp`: read-only tools over MCP | Done |
+| `akoa-agent`: LangGraph copilot (Qwen3 8B via Ollama), HTTP API, LangGraph Studio | Done, read-only |
+| Right-sizing from measured usage (requests vs p95) | Not built |
+| Agent *proposing* changes (human still approves) | Planned |
 | Load forecasting | On hold |
-| Policy / decision engine (recommendations, risk) | Next |
-| Action pipeline + email approval, LLM agent, React UI | Not started (UI designed in Figma) |
 
-## 2. Architecture (current)
+## 2. Architecture
 
 ```
- load scripts ──► frontend (8001) ──► backend (8000)        db-service (8002, idle on purpose)
-                       │                  │                        │
-                       └──────── /metrics ┴────────────────────────┘
-                                         │
-                      Prometheus + kube-state-metrics + cAdvisor (namespace: monitoring)
-                                         │
-                     ┌───────────────────┴───────────────┐
-                     ▼                                   ▼
-              AKOA API (8100)                   tools/collector_v2.py
-        services · metrics · costs                  (CSV datasets)
-                     │
-                 Grafana (3000), optional
+ loadgen ──► demo services (11, namespace default) ──/metrics──► Prometheus + kube-state-metrics + cAdvisor
+                                                                        │
+                                                                        ▼
+ Browser (React UI) ───────────────────────────────► AKOA API  (FastAPI, :8100)
+   │        ▲   login, data, approve/reject            │  policy engine · cost engine · MongoDB (users, audit, actions)
+   │        │                                          │  live mode only: scale a Deployment via the Kubernetes API
+   │        │                                          ▲
+   │        └──── SSE (steps + answer) ──── Agent API (FastAPI, :8200) ── threads in MongoDB
+   │                                              │
+   └── Copilot page                               ▼
+                                         LangGraph: guard → agent ⇄ tools → verify
+                                                  │                │
+                                          Qwen3 8B (Ollama)   akoa-mcp (stdio) ── GET only ──► AKOA API
 ```
 
-`db-service` is deliberately not called by anything. It is the ground-truth **idle service** for waste detection.
+The user's own login token is passed all the way down (UI → agent API → MCP → AKOA API), so the backend's roles and audit apply to the agent exactly as they do to a person.
 
-## 3. Prerequisites
+## 3. Safety model
 
-| Tool | Notes |
-|---|---|
-| Docker (Docker Desktop on Windows/macOS) | Must be running |
-| [Minikube](https://minikube.sigs.k8s.io/docs/start/) | Docker driver |
-| kubectl | |
-| [Helm](https://helm.sh/docs/intro/install/) | 3.x or 4.x |
-| Python 3.10+ | For the API and tools |
-| ~6 GB free RAM for Minikube | The monitoring stack is memory-hungry |
-
-**Windows:** run `minikube`, `kubectl`, `helm` and `python` from the **same PowerShell**, and keep the project on a normal Windows path such as `C:\dev\akoa`, not under `\\wsl.localhost\...`. Mixing WSL and PowerShell breaks kubeconfig (see Troubleshooting).
+- **Nothing changes the cluster without a human.** Recommendations are produced by `policy.yaml` rules; approving one is a human action with a role check. High-risk actions (such as scaling to zero) need an admin and a typed confirmation phrase.
+- **Dry-run by default.** `AKOA_EXECUTION_MODE=dry_run` runs the role, confirmation and safety checks and records every approval (the cooldown applies in live mode only), but sends nothing to Kubernetes. `live` scales a Deployment through the `scale` subresource, and that is all the code can do.
+- **Guard rails on execution:** minimum replicas, maximum step, cooldown between changes to one service, post-change verification, and an audit record for every step.
+- **The copilot is read-only.** It is offered only tools declared tier T0 (read). It has no approve or execute tool, and the agent never holds approver authority.
+- **Every number it quotes is checked.** The verifier requires each number and id in an answer to appear in that run's tool output. A failed check gets one retry, then the answer is returned flagged "Not verified".
+- **Tool output is data, not instructions.** The model is told so, and the UI renders answers as plain text (no HTML, no links).
 
 ## 4. Repository layout
 
 ```
 akoa/
-├── k8s/            Deployments, Services, ServiceMonitor
-├── services/
-│   ├── frontend/   FastAPI, :8001, calls backend at /backend
-│   ├── backend/    FastAPI, :8000, /work sleeps 100 ms
-│   └── db/         FastAPI, :8002, simulated DB (idle)
-├── tools/
-│   ├── diurnal.py        Day/night load generator with replica-scaling schedule
-│   ├── collector_v2.py   Prometheus → CSV, joined with the load log
-│   ├── runner.py         v1 staged scenarios (older)
-│   └── collector.py      v1 collector (older)
-└── api/            AKOA API (FastAPI)
-    ├── app/        routes, Prometheus client, status rules, cost engine
-    ├── tests/      56 tests, no cluster needed
-    ├── pricing.yaml        Cost model (edit this)
-    └── dependencies.yaml   Service dependency map (edit this)
+├── apis/           AKOA API (FastAPI): routes, policy + cost engines, accounts, pipeline
+│   ├── policy.yaml  pricing.yaml  dependencies.yaml     (edit these)
+│   └── tests/       no cluster, no MongoDB needed
+├── akoa-mcp/       Read-only AKOA tools over MCP (14 tools)
+├── akoa-agent/     LangGraph copilot, CLI, agent HTTP API, Studio entry point
+├── chart/          Helm chart for the 11 demo services
+├── k8s/            Raw manifests (including the API's RBAC: akoa-api-rbac.yaml)
+├── services/       Demo apps (each exposes /, /health, /work, /metrics)
+└── tools/          loadgen.py, diurnal.py, collector_v2.py (older: runner.py, collector.py)
 ```
+The React frontend (TanStack Start + Vite) lives in its own folder, `Frontend/`.
 
-Every service exposes `/`, `/health`, `/work` and `/metrics` (via `prometheus-fastapi-instrumentator`). The frontend adds `/backend`.
+`db-service`-style idle services are deliberate: they are the ground truth for waste detection.
 
-## 5. Quick start
+## 5. Prerequisites
 
-All commands run from the repository root. Commands are identical in PowerShell and bash unless marked.
+| Tool | Notes |
+|---|---|
+| Docker (Desktop on Windows/macOS) | Must be running |
+| [Minikube](https://minikube.sigs.k8s.io/docs/start/), kubectl, [Helm](https://helm.sh/docs/intro/install/) 3.x/4.x | Docker driver |
+| Python 3.10+ | API, MCP, agent. LangGraph Studio needs **3.11+** |
+| MongoDB | Users, audit, agent conversations. `docker run -d -p 27017:27017 mongo:7` is enough |
+| Node 18+ | Frontend |
+| [Ollama](https://ollama.com) + `qwen3:8b` | Copilot only. About 6 GB free RAM; use `qwen3:4b` if memory is tight |
+| ~6 GB free RAM for Minikube | The monitoring stack is memory-hungry |
 
-### 5.1 Start Minikube
+**Windows:** run `minikube`, `kubectl`, `helm` and `python` from the same PowerShell. Python can run from a `\\wsl.localhost\...` path, but SQLite-backed tools (LangGraph Studio) cannot; see Troubleshooting. Always install with `python -m pip` so the package goes to the same Python that runs it.
+
+## 6. Quick start
+
+### 6.1 Cluster and monitoring
 
 ```
 minikube start --cpus=4 --memory=6144
-kubectl get nodes
-```
-
-The node should show `Ready`.
-
-### 5.2 Install Prometheus + Grafana
-
-Install this **before** applying `k8s/`: the ServiceMonitor needs the CRDs this chart creates. The extra flags keep 14 days of metrics on a persistent volume, so history survives a Prometheus restart.
-
-```
 helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
 helm repo update
 helm install monitoring prometheus-community/kube-prometheus-stack -n monitoring --create-namespace --set prometheus.prometheusSpec.retention=14d --set "prometheus.prometheusSpec.storageSpec.volumeClaimTemplate.spec.resources.requests.storage=5Gi" --set "prometheus.prometheusSpec.storageSpec.volumeClaimTemplate.spec.accessModes[0]=ReadWriteOnce"
-kubectl get pods -n monitoring
+kubectl get pods -n monitoring        # wait until all Running (2-5 min)
 ```
+Install this **before** the services: the ServiceMonitor needs the CRDs this chart creates.
 
-Wait 2-5 minutes until every pod is `Running` (Grafana shows `3/3`). If pods stay `Pending`, Minikube is short on memory; restart it with more (`minikube stop`, then `minikube start --cpus=4 --memory=6144`).
+### 6.2 Demo services
 
-### 5.3 Build the images into Minikube
-
-Deployments use `imagePullPolicy: Never`, so images must exist **inside** Minikube. Each tag must match its own folder.
+Deployments use `imagePullPolicy: Never`, so images must be built **inside** Minikube, and each tag must be built from **its own** folder. Image names and tags are in `chart/values.yaml`. Example:
 
 ```
 minikube image build -t akoa-backend:1.0 ./services/backend
-minikube image build -t akoa-frontend:1.0 ./services/frontend
-minikube image build -t akoa-db:1.0 ./services/db
-```
-
-### 5.4 Deploy
-
-```
-kubectl apply -f k8s/
+# ...repeat for each service listed in chart/values.yaml
+helm install akoa ./chart
 kubectl get pods,svc
 ```
+All pods should be `Running` and `1/1`. `ErrImageNeverPull` means an image is missing or tagged from the wrong folder (see Troubleshooting).
 
-Expect `backend`, `frontend` and `db-service` pods `Running` and `1/1`. Only `frontend` is a `NodePort`; the others are `ClusterIP`. If you inherited a leftover `nginx` deployment, remove it (`kubectl delete deploy nginx`) so it doesn't pollute the data.
+### 6.3 Prometheus access
 
-### 5.5 Verify the service chain
-
-Keep this running in its own terminal (the port changes every time):
-
-```
-minikube service frontend --url
-```
-
-In another terminal, using the printed URL:
-
-```
-curl http://127.0.0.1:<port>/
-curl http://127.0.0.1:<port>/backend
-```
-
-(PowerShell: use `curl.exe`; plain `curl` is an alias for `Invoke-WebRequest`.)
-
-Expected:
-```
-{"service":"frontend","status":"running"}
-{"service":"frontend","backend_response":{"message":"work completed"}}
-```
-
-### 5.6 Open Prometheus and confirm scraping
-
+Leave this running in its own terminal; the API and collector read from it:
 ```
 kubectl -n monitoring port-forward svc/monitoring-kube-prometheus-prometheus 9090
 ```
+Check <http://localhost:9090/targets>: the `akoa-services` targets should all be UP.
 
-Open <http://localhost:9090/targets>. `serviceMonitor/monitoring/akoa-services/0` should show **3 targets, all UP**. Then try:
-
-```
-sum(rate(http_requests_total{handler!="/metrics"}[1m])) by (job)
-```
-
-### 5.7 Run the AKOA API
+### 6.4 AKOA API
 
 ```
-cd api
-python -m venv .venv
+cd apis
+python -m venv .venv          # activate: .\.venv\Scripts\Activate.ps1  |  source .venv/bin/activate
+python -m pip install -r requirements-dev.txt
+python -m pytest              # no cluster or MongoDB needed
 ```
+Set the environment (PowerShell shown; use `export` in bash):
+```
+$env:AKOA_SERVICES      = "<comma-separated Service names from your cluster>"
+$env:AKOA_MONGO_URL     = "mongodb://localhost:27017"
+$env:AKOA_REQUIRE_AUTH  = "true"
+$env:AKOA_JWT_SECRET    = "<32+ random characters>"      # python -c "import secrets;print(secrets.token_urlsafe(48))"
+$env:AKOA_ADMIN_EMAIL   = "you@example.com"              # first run only: creates the first admin
+$env:AKOA_ADMIN_PASSWORD = "<10+ characters>"            # remove after the first start
+$env:AKOA_EXECUTION_MODE = "dry_run"                     # leave as dry_run until you trust it
+uvicorn app.main:app --port 8100
+```
+Interactive docs: <http://localhost:8100/docs>. Keep secrets in a `.env` that is **not committed**; never paste them into chats or logs. Without `AKOA_JWT_SECRET` the API uses a random one and every restart signs everyone out.
 
-Activate it: PowerShell `.\.venv\Scripts\Activate.ps1`, bash `source .venv/bin/activate`. Then:
+For `live` mode the API needs credentials that can `get`/`patch` `deployments/scale`: in-cluster it uses a service account (`k8s/akoa-api-rbac.yaml`); locally it uses your kubeconfig, and it needs `pip install kubernetes` (already in `requirements.txt`).
+
+### 6.5 Frontend
 
 ```
-pip install -r requirements-dev.txt
-pytest
-uvicorn app.main:app --reload --port 8100
+cd Frontend
+npm install
+npm run dev
 ```
+Defaults: API at `http://localhost:8100` (`VITE_AKOA_API_BASE_URL`), Copilot service at `http://localhost:8200` (`VITE_AKOA_AGENT_BASE_URL`). If the dev server's origin is not `http://localhost:5173`, set `AKOA_CORS_ORIGINS` for the API (and `AKOA_AGENT_CORS_ORIGINS` for the agent API; it already allows 8080, 5173 and 3000).
 
-`pytest` should print `56 passed` (it uses a fake Prometheus). The API needs the Prometheus port-forward from 5.6 running. Open <http://localhost:8100/docs> for interactive docs.
-
-### 5.8 Grafana (optional)
-
-```
-kubectl -n monitoring port-forward svc/monitoring-grafana 3000:80
-```
-
-Open <http://localhost:3000>, user `admin`. Password:
+### 6.6 Copilot (agent)
 
 ```
-# bash
-kubectl -n monitoring get secret monitoring-grafana -o jsonpath="{.data.admin-password}" | base64 -d; echo
-# PowerShell
-[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String((kubectl -n monitoring get secret monitoring-grafana -o jsonpath="{.data.admin-password}")))
+ollama pull qwen3:8b
+cd akoa-agent
+python -m pip install -r requirements.txt
+$env:AKOA_API_URL = "http://localhost:8100"
+python -m akoa_agent.api        # Copilot service on http://127.0.0.1:8200  (run from the akoa-agent folder)
 ```
+- Try it without the UI: `python -m akoa_agent` (asks for your AKOA email and password).
+- `akoa-mcp` needs no separate start: the agent launches it as a child process. If it is not next to `akoa-agent`, set `AKOA_AGENT_MCP_DIR`.
+- See the graph run step by step in LangGraph Studio: `akoa-agent/README.md`.
 
-### Terminals you will have open
+## 7. AKOA API
 
-| # | Command | Why |
+Base URL `http://localhost:8100`. With `AKOA_REQUIRE_AUTH=true`, every route except `/api/health` needs a login token.
+
+| Endpoint | Returns / does | Role |
 |---|---|---|
-| 1 | `minikube service frontend --url` | Tunnel to the frontend (Docker driver on Windows/macOS) |
-| 2 | `kubectl -n monitoring port-forward svc/monitoring-kube-prometheus-prometheus 9090` | API and collector read from this |
-| 3 | `uvicorn app.main:app --port 8100` (in `api/`) | AKOA API |
-| 4 | Anything else (load generator, curl) | |
+| `GET /api/health` | API up, Prometheus reachable | public |
+| `POST /api/auth/login`, `POST /api/auth/logout` | Sign in (returns a token) / out | public / any |
+| `GET, PATCH /api/me`, `POST /api/me/password` | Own profile, password | any |
+| `GET, PATCH /api/settings` | User settings | any |
+| `GET, POST /api/users`, `PATCH /api/users/{id}` | User management | admin |
+| `GET /api/overview` | Summary tiles, service table, telemetry source (facts only) | viewer |
+| `GET /api/services`, `/api/services/{name}` | Status, replicas, CPU/memory vs request, req/s, errors, latency, pods | viewer |
+| `GET /api/metrics/{name}?range=15m\|1h\|6h\|24h\|7d` | Time series with min/avg/max/last | viewer |
+| `GET /api/costs?usage_window=10m\|1h\|6h\|24h&profile=` | Allocated, used and unused monthly cost per service | viewer |
+| `GET /api/costs/estimate?service=&replicas=&profile=`, `/api/costs/profiles` | What-if cost; pricing profiles | viewer |
+| `GET /api/policy` | The active `policy.yaml` | viewer |
+| `GET /api/recommendations`, `/{id}` | Recommendations with risk, confidence, reasons, the rule that fired | viewer |
+| `POST /api/recommendations/{id}/approve`, `/reject` | Decide on a recommendation | engineer (high risk: admin + typed confirmation) |
+| `GET /api/scaling-actions`, `/{id}` | Every approved/rejected/applied action and its outcome | viewer |
+| `GET /api/execution` | Execution mode, cooldown, verification settings | viewer |
+| `GET /api/actions` | Audit log (admins see all, others their own) | viewer |
 
-## 6. AKOA API
-
-Base URL `http://localhost:8100`. Everything is read-only (GET).
-
-| Endpoint | Returns |
-|---|---|
-| `/api/health` | API up, and whether Prometheus is reachable |
-| `/api/overview` | Summary tiles, service table, telemetry source status (facts only, no recommendations) |
-| `/api/services` | One summary per service: status, replicas, CPU/memory vs request, req/s, error rate, latency |
-| `/api/services/{name}` | Summary plus pods, configured dependencies, 10-minute analysis-window averages |
-| `/api/metrics/{name}?range=15m\|1h\|6h\|24h\|7d` | Time series with min/avg/max/last |
-| `/api/costs?usage_window=10m\|1h\|6h\|24h&profile=` | Allocated, used and unused monthly cost per service |
-| `/api/costs/estimate?service=&replicas=&profile=` | What-if: monthly cost of a different replica count |
-| `/api/costs/profiles` | Configured pricing profiles |
-
-Examples:
-
-```
-curl "http://localhost:8100/api/services"
-curl "http://localhost:8100/api/costs?usage_window=1h"
-curl "http://localhost:8100/api/costs/estimate?service=backend&replicas=3"
-```
+Errors share one shape: `{"error": {"code", "message"}}`. If Prometheus is unreachable you get `503 telemetry_unavailable`.
 
 **How to read the numbers**
 - **CPU %** is usage as a percentage of the CPU **request**, so it can exceed 100%.
-- **Status** is one of Healthy, Underutilized, Warning, Degraded, Critical, Unknown, and each response includes `status_reasons` explaining why. Thresholds are env vars (below).
-- **`req_rate`**: `0` means the app is scraped and idle; `null` means it isn't scraped, so AKOA can't call it idle.
-- **Costs are modeled.** Minikube has no real bill. Allocated cost is what the requested CPU/memory would cost on the selected pricing profile; used cost applies the same rates to average actual usage; the gap is the waste. Every cost response carries an `assumptions` block (rates, exchange rate, multiplier, source). The estimate endpoint is arithmetic only and says nothing about whether a change is safe.
-- **Errors** share one shape: `{"error": {"code", "message"}}`. If Prometheus is unreachable you get `503 telemetry_unavailable` with the last successful update time.
+- **Status** is Healthy, Underutilized, Warning, Degraded, Critical or Unknown, with `status_reasons`.
+- **`req_rate`**: `0` means scraped and idle; `null` means not scraped, so AKOA can't call it idle.
+- **Costs are modeled.** Minikube has no bill. Allocated cost is what the *requested* CPU/memory would cost on the selected profile; used cost applies the same rates to average actual usage. Every response carries an `assumptions` block.
+- **Latency** is a mean, not a p95.
 
-### Configuration
+## 8. Policy and approvals
 
-Environment variables (all optional):
+`apis/policy.yaml` holds every threshold the policy engine uses, and `GET /api/policy` echoes it, so a recommendation can always be traced to its rule. It sets lookback windows (scale-up, scale-down, idle), the share of the window that must contain data, CPU thresholds, minimum/maximum replicas and step size, scale-to-zero (offered only as high risk), headroom, and `safety` flags (low-risk actions still need a human unless you turn that off).
+
+Flow: **recommend** (recomputed on demand, cached and concurrency-limited) → **approve or reject** (role-checked, recorded) → **execute** (dry-run or live, with cooldown and pre-checks) → **verify** the Deployment settled → **audit**.
+
+Demo tip: the default scale-up lookback is 30 minutes with 80% sustained, which is longer than a short load test. For demos, set `scale_up: 5m` in `policy.yaml`.
+
+## 9. The copilot
+
+```
+guard → agent ⇄ tools → verify
+```
+- **guard**: rejects empty or oversized questions and strips junk before the model is called.
+- **agent**: Qwen3 8B (local, via Ollama) decides which tool to call, or writes the answer.
+- **tools**: runs only allowlisted read-only tools, with a budget (6 calls), timeouts, size caps, and repeat-call caching.
+- **verify**: every number and id in the answer must appear in this run's tool output, otherwise one retry, then a "Not verified" flag.
+
+Conversations are stored per user in MongoDB (`agent_threads`) and are private to their owner, admins included. Answers stream as events: tool steps first, then the checked answer. The Copilot page shows the steps, a Verified / Not verified badge, and a Stop button.
+
+Limits, stated plainly: it is read-only; cost figures are modeled; it does not yet compare requests and limits with measured p95 usage, so over-requested pods are not flagged as waste.
+
+## 10. Configuration
+
+**AKOA API** (all optional unless noted)
 
 | Variable | Default |
 |---|---|
 | `AKOA_PROMETHEUS_URL` | `http://localhost:9090` |
 | `AKOA_NAMESPACE` | `default` |
-| `AKOA_SERVICES` | `frontend,backend,db-service` (allowlist) |
+| `AKOA_SERVICES` | allowlist of Service names (set it to match your cluster) |
 | `AKOA_ENVIRONMENT` | `Development / Minikube` |
 | `AKOA_CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` |
-| `AKOA_PRICING_FILE` / `AKOA_DEPENDENCIES_FILE` | `api/pricing.yaml` / `api/dependencies.yaml` |
-| `AKOA_WARN_CPU_PCT` | `100` (Warning above this % of request) |
-| `AKOA_IDLE_CPU_PCT` / `AKOA_IDLE_REQ_RATE` | `10` / `1` (Underutilized below both) |
-| `AKOA_WARN_ERROR_RATE` / `AKOA_DEGRADED_ERROR_RATE` | `0.01` / `0.05` |
+| `AKOA_PRICING_FILE`, `AKOA_DEPENDENCIES_FILE`, `AKOA_POLICY_FILE` | the YAML files in `apis/` |
+| `AKOA_MONGO_URL`, `AKOA_MONGO_DB` | `mongodb://localhost:27017`, `akoa` |
+| `AKOA_REQUIRE_AUTH` | `false`; set `true` for any shared use |
+| `AKOA_JWT_SECRET`, `AKOA_JWT_TTL_MIN` | random per start; 60 minutes |
+| `AKOA_ADMIN_EMAIL`, `AKOA_ADMIN_PASSWORD` | first admin, created only when no users exist |
+| `AKOA_EXECUTION_MODE` | `dry_run` (or `live`) |
+| `AKOA_COOLDOWN_MIN`, `AKOA_VERIFY_TIMEOUT_S`, `AKOA_VERIFY_POLL_S` | 10, 60, 2 |
+| `AKOA_WARN_CPU_PCT`, `AKOA_IDLE_CPU_PCT`, `AKOA_IDLE_REQ_RATE`, `AKOA_WARN_ERROR_RATE`, `AKOA_DEGRADED_ERROR_RATE`, `AKOA_RESTART_WARN_1H`, `AKOA_RATE_WINDOW` | status thresholds |
 
-**`api/pricing.yaml`** holds the cost model: currency (INR/USD), exchange rate, hours per month, `simulation_multiplier`, and provider profiles. The shipped AWS Fargate (US East) rates were taken from AWS's published per-second prices on 2026-10-23, and the ₹/USD rate is a reference value from 2026-10-22; update both periodically. Minikube pods request very little (100m CPU / 128Mi), so absolute costs are small; set `simulation_multiplier: 10` to model production-sized pods, and say so in any write-up. To add a provider, copy a profile and fill in rates from that provider's own price list. A bad pricing file stops the API at startup with a clear message.
+**Agent** (`AKOA_API_URL` default `http://localhost:8100`): `AKOA_AGENT_MODEL` (`qwen3:8b`), `AKOA_AGENT_OLLAMA_URL`, `AKOA_AGENT_NUM_CTX` (16384), `AKOA_AGENT_MAX_TOOL_CALLS`, `AKOA_AGENT_RUN_TIMEOUT_S`, `AKOA_AGENT_MCP_DIR`, `AKOA_AGENT_TOKEN`, and for the HTTP service `AKOA_AGENT_PORT` (8200), `AKOA_AGENT_CORS_ORIGINS`, `AKOA_AGENT_MAX_CONCURRENT`. Full list in `akoa-agent/README.md`.
 
-**`api/dependencies.yaml`** declares which service calls which. It is configured knowledge, not observed traffic, and the API labels it that way.
+**`pricing.yaml`** holds the cost model: currency, exchange rate, hours per month, `simulation_multiplier` (set `10` to model production-sized pods and say so in any write-up), and provider profiles. The shipped AWS Fargate (US East) rates and the ₹/USD reference rate were taken in October 2026; update both periodically. A bad file stops the API at startup with a clear message.
 
-## 7. Generating load and datasets
+## 11. Load and datasets
 
-Needs the frontend tunnel (terminal 1) and the Prometheus port-forward (terminal 2). Install the one dependency: `pip install requests`.
+`tools/loadgen.py` generates load to every service (it finds Services labeled `monitoring=akoa` through `kubectl port-forward`) with per-service profiles: idle, steady, ramp, pressure, spike, diurnal, bursty, noisy. Run `python tools/loadgen.py --help` for options.
 
-**Generate a compressed "day/night" workload** with random spikes and a replica-scaling schedule, writing a per-second ground-truth log:
-
+`tools/diurnal.py` plays a compressed day/night workload with random spikes and a replica schedule, and writes a per-second ground-truth log; `tools/collector_v2.py` pulls the matching Prometheus data into a CSV:
 ```
-cd tools
 python diurnal.py http://127.0.0.1:<tunnel-port> --period 1800 --days 4 --seed 1 --scale "0.3:2,0.6:3,0.8:1"
-```
-
-- `--period` is seconds per simulated day; total runtime is `period × days`. For a quick pipeline test use `--period 300 --days 2` (10 minutes).
-- `--scale` is `fraction_of_run:replicas` for the backend. The script restores the original replica count when it ends or you press Ctrl+C.
-- `--peak` (default 80) is the daytime req/s. The demo stack saturates around 100-110 req/s.
-- **Don't restart any deployment during a run.** The tunnel port changes and the load silently stops.
-
-**Collect the metrics for that run** (times in UTC, from the start and end of the run):
-
-```
 python collector_v2.py --start 2026-10-15T20:00:00 --end 2026-10-15T22:00:00 --log load_log.csv --out run1.csv
 ```
+Do not restart a deployment during a run: the port changes and the load silently stops. Hold one run out for testing any future model.
 
-Output: one row per 15 s per service with `cpu_m, mem_mib, req_rate, lat_mean_s, replicas, cpu_req_m` plus the ground truth (`target_rps, phase, spike, replicas_cmd`). Use several runs with different seeds and peaks, and hold one run out for testing any model. `runner.py` and `collector.py` are the older single-pass versions.
+## 12. Tests
 
-## 8. Troubleshooting
+| Part | Command (from its folder) |
+|---|---|
+| API | `python -m pytest` (needs `requirements-dev.txt`; no cluster or MongoDB) |
+| akoa-mcp | `python -m pytest` (starts the real API with a fake Prometheus) |
+| akoa-agent | `python -m pytest` (scripted model, real MCP server and real API) |
+| Frontend | `npm test` (or `npx vitest run`) |
+
+The agent and MCP tests need the API folder (`AKOA_BACKEND_DIR`, default `../apis`).
+
+## 13. Troubleshooting
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| Pod `ErrImageNeverPull` | Image not built inside Minikube | Run the matching `minikube image build` (5.3), then `kubectl delete pod -l app=<name>` |
-| `/backend` returns `{"detail":"Not Found"}` | Running image predates the route | Rebuild the frontend image, `kubectl rollout restart deploy/frontend` |
-| `kubectl`/`helm`: `localhost:8080 connection refused` | Shell has no kubeconfig (typical: WSL vs Windows) | Use the same shell where Minikube was started |
-| `helm`: not recognized (Windows) | PATH not refreshed after install | Open a new PowerShell window |
-| `minikube service` prints a port, then it dies | Tunnel closed | Keep that terminal open; the port changes each time |
-| Prometheus target DOWN, `404` on `/metrics` | Pod runs an image without the instrumentator | Check `main.py` and `requirements.txt`, rebuild, restart the deployment |
-| Target DOWN, `connection refused` | Service `targetPort` doesn't match the container port | db-service listens on 8002; check the Service manifest |
-| No `akoa-services` targets | ServiceMonitor missing label `release: monitoring`, Service missing `monitoring: akoa`, or port not named `http` | Fix the manifests and re-apply |
-| API returns `503 telemetry_unavailable` | Prometheus port-forward not running | Start terminal 2 |
-| Metrics empty after a Prometheus restart | History was not on a persistent volume | Install with the flags in 5.2; check `kubectl get pvc -n monitoring` |
-| `curl` output looks wrong (PowerShell) | `curl` is an alias | Use `curl.exe` |
-| Short burst of errors when scaling up | New pods receive traffic before the app is listening | Add a readiness probe (below) |
+| `ErrImageNeverPull` | Image not built inside Minikube, or built from the wrong folder | Rebuild with `minikube image build -t <tag> ./services/<that service>`, then `kubectl delete pod -l app=<name>` |
+| `helm install` creates no pods | Template files not in `chart/templates/` | Check the chart layout |
+| `kubectl`/`helm`: `localhost:8080 connection refused` | Shell has no kubeconfig (WSL vs Windows mix) | Use the shell where Minikube was started |
+| API `503 telemetry_unavailable` | Prometheus port-forward not running | Start it (6.3) |
+| UI gets 401 right after sign-in | Token expired, or the API restarted without a fixed `AKOA_JWT_SECRET` | Sign in again; set the secret |
+| Browser CORS error from the UI | Frontend origin not allowed | Add it to `AKOA_CORS_ORIGINS` (API) or `AKOA_AGENT_CORS_ORIGINS` (agent) |
+| `No module named akoa_agent.api` | Wrong folder, or file in the wrong place | Run from `akoa-agent/` (the folder that contains `akoa_agent/`); `api.py` and `config.py` belong inside `akoa_agent/`. The module name uses an underscore |
+| Copilot says "Copilot offline" | Agent API not running | `python -m akoa_agent.api` |
+| Copilot says "Model server down" / "Model not pulled" | Ollama not running, or no model | Start Ollama; `ollama pull qwen3:8b` |
+| Agent works against the wrong backend | A stale `AKOA_API_URL`, or another service on that port | `echo $env:AKOA_API_URL`; the MCP server logs which backend it uses at startup |
+| Studio: `database is locked (SQLITE_BUSY)` | Studio's SQLite store on a `\\wsl.localhost` share | Run `langgraph dev` from a local Windows folder (see `akoa-agent/README.md`) |
+| Studio: `colorama` error on Windows | Missing optional dependency | `python -m pip install colorama` |
+| `mcp` import errors after installing the Studio CLI | The CLI pulls `mcp` 2.x; the agent needs 1.x | `python -m pip install "mcp>=1.24,<2"` |
+| Short burst of errors when scaling up | New pods get traffic before the app is listening | Add readiness probes (below) |
 
-## 9. Known gaps and recommended fixes
+## 14. Known gaps
 
-- **Add readiness probes** to all three Deployments. Without them, scaling up briefly sends traffic to pods that aren't listening yet (observed as a few seconds of connection errors during replica changes). Example for backend (use ports 8001 for frontend and 8002 for db-service):
-  ```yaml
-  readinessProbe:
-    httpGet: { path: /health, port: 8000 }
-    initialDelaySeconds: 2
-    periodSeconds: 2
-  ```
-- Costs and statuses are computed from CPU/memory **requests**. Services without requests report `available: false` rather than a made-up number.
-- Only the AWS Fargate pricing profile is verified so far.
-- Kubernetes events, forecasts, recommendations and any change to the cluster are not implemented yet.
+- **Right-sizing is not implemented.** Costs and recommendations are based on declared requests and observed load; AKOA does not yet compare requests and limits with measured p95 CPU/memory to flag over-requested pods. This is the next signal to add (as another read-only tool, so the verifier covers it).
+- **Readiness probes** are not on all demo Deployments; scaling up can briefly send traffic to pods that are not listening yet.
+- Only the AWS Fargate pricing profile is verified. Costs are always estimates, never billing data.
+- Forecasting is on hold. Until it exists, nothing is eligible for automatic execution.
+- Login tokens are kept in the browser's `localStorage`, a known trade-off for this stage.
+- Services that report no requests show `available: false` instead of an invented number.
 
-## 10. Cleanup
+## 15. Cleanup
 
 ```
-kubectl delete -f k8s/
+helm uninstall akoa
 helm uninstall monitoring -n monitoring
 minikube delete        # removes the whole cluster and its data
 ```
 
-## 11. Design principles
+## 16. Design principles
 
-- **No fake intelligence.** Anything shown to a user is either measured, configured, or clearly labeled as modeled or demo data.
-- **Deterministic policy gates every action.** The LLM can propose; policy and human approval decide.
-- **Explainable outputs.** Statuses, costs and (later) recommendations carry their reasons and assumptions.
+- **No fake intelligence.** Anything shown to a user is measured, configured, or clearly labeled as modeled or demo data.
+- **Deterministic policy gates every action.** The LLM can explain and propose; policy and human approval decide.
+- **The agent is the user.** It carries the caller's identity; it never has more authority than the person asking.
+- **Explainable outputs.** Statuses, costs and recommendations carry their reasons and assumptions; answers carry their evidence.
 - **Bottom-up build order.** Measure first, then model, then decide, then act.

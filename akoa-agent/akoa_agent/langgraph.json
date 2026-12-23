@@ -1,6 +1,0 @@
-{
-  "dependencies": ["."],
-  "graphs": {
-    "akoa-agent": "./studio.py:get_graph"
-  }
-}
